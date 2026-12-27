@@ -9,10 +9,19 @@
         --sga-navy: #0f172a;
         --sga-slate: #1e293b;
         --sga-accent: #2563eb;
-        --sga-extra-bg: #fef3c7;
+        --sga-extra-bg: #fffbeb;
         --sga-extra-bd: #f59e0b;
-        --sga-hueco-bg: #fee2e2;
+        --sga-hueco-bg: #fef2f2;
         --sga-hueco-bd: #ef4444;
+        --sga-m-bg: #e0f2fe;
+        --sga-m-fg: #0369a1;
+        --sga-m-bd: #7dd3fc;
+        --sga-t-bg: #f0fdfa;
+        --sga-t-fg: #0f766e;
+        --sga-t-bd: #5eead4;
+        --sga-n-bg: #eef2ff;
+        --sga-n-fg: #3730a3;
+        --sga-n-bd: #a5b4fc;
     }
     body {
         background-color: #f1f5f9;
@@ -37,7 +46,7 @@
     .sga-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
-        border-radius: 10px;
+        border-radius: 12px;
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
     }
     .badge-extra {
@@ -45,15 +54,50 @@
         color: #92400e;
         border: 1px solid #f59e0b;
         font-weight: 700;
+        font-size: 0.68rem;
+        letter-spacing: 0.02em;
+    }
+    .badge-hueco {
+        background-color: #fee2e2;
+        color: #b91c1c;
+        border: 1px solid #f87171;
+        font-weight: 700;
+        font-size: 0.68rem;
+        letter-spacing: 0.02em;
+    }
+    .turno-pill {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
         font-size: 0.7rem;
+        line-height: 1;
+        padding: 0.24rem 0.48rem;
+        border-radius: 999px;
+        border: 1px solid transparent;
+    }
+    .turno-pill-M {
+        background-color: var(--sga-m-bg);
+        color: var(--sga-m-fg);
+        border-color: var(--sga-m-bd);
+    }
+    .turno-pill-T {
+        background-color: var(--sga-t-bg);
+        color: var(--sga-t-fg);
+        border-color: var(--sga-t-bd);
+    }
+    .turno-pill-N {
+        background-color: var(--sga-n-bg);
+        color: var(--sga-n-fg);
+        border-color: var(--sga-n-bd);
     }
     .slot-extra {
-        background-color: #fffbeb !important;
+        background-color: var(--sga-extra-bg) !important;
     }
     .slot-hueco {
-        background-color: #fef2f2 !important;
+        background-color: var(--sga-hueco-bg) !important;
     }
     .slot-bloqueado {
-        box-shadow: inset 3px 0 0 #2563eb;
+        box-shadow: inset 4px 0 0 #2563eb;
     }
 </style>
