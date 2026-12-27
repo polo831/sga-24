@@ -111,6 +111,9 @@ class PersonalModel extends Model
             if ($nombreNorm === $needle) {
                 return ['match' => $p, 'ambiguo' => false, 'candidatos' => [$p]];
             }
+            if ($legajoNorm !== '' && $nombreNorm !== '' && $needle === ($legajoNorm . ' ' . $nombreNorm)) {
+                return ['match' => $p, 'ambiguo' => false, 'candidatos' => [$p]];
+            }
         }
 
         // 2. Coincidencia por palabra exacta (ej. Apellido) o alias "encargado"

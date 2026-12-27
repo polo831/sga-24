@@ -38,7 +38,9 @@
     $qs = '?anio=' . $periodo['anio'] . '&mes=' . $periodo['mes'] . '&quincena=' . $periodo['quincena'];
     $destinoAction = 'carga';
     $porPersonal = $dispMapas['por_personal'] ?? [];
+    $slotsPorPersonal = $dispMapas['slots_por_personal'] ?? [];
     $conteoPersonal = $dispMapas['conteo_por_personal'] ?? [];
+    $guardadosPidsMap = array_flip(array_map('intval', $guardadosPids ?? []));
     ?>
 
     <div class="container-fluid px-3 px-lg-4 py-4">
@@ -95,7 +97,7 @@
                             <h5 class="fw-bold mb-2">Carga rápida desde WhatsApp</h5>
                             <p class="small text-muted mb-3">
                                 Pegá una línea por efectivo con su apellido, nombre o legajo seguido de <code>:</code> y los días/turnos (<code>M</code> 06-14, <code>T</code> 14-22, <code>N</code> 22-06).
-                                Soporta rangos y combinaciones como <code>1M 1T, 4N, 12MT</code> o <code>1-3N</code>.
+                                Soporta formatos exactos como <code>1M 1T, 4N, 12MT</code>, <code>16/12 M</code> o <code>1-3N</code>; nunca se expande a otros días ni a otros turnos.
                             </p>
 
                             <form method="POST" action="<?= $ruta ?>carga/parsear">
@@ -171,7 +173,7 @@
                                 <?php if (!empty($preview['matches'])): ?>
                                     <div class="mb-3">
                                         <div class="small fw-semibold text-success mb-2">
-                                            Turnos reconocidos (<?= (int)$preview['total_slots_validos'] ?> válidos):
+                                            Vista previa del parseo — pares exactos (fecha, turno) a guardar (<?= (int)$preview['total_slots_validos'] ?> válidos):
                                         </div>
                                         <div class="list-group list-group-flush border rounded">
                                             <?php foreach ($preview['matches'] as $m): ?>
@@ -182,7 +184,9 @@
                                                     </div>
                                                     <div class="mt-1">
                                                         <?php foreach ($m['slots'] as $s): ?>
-                                                            <span class="disp-chip"><?= sprintf('%02d', $s['dia']) . $s['turno'] ?></span>
+                                                            <span class="disp-chip" title="<?= htmlspecialchars($s['fecha'] . ' · Turno ' . $s['turno']) ?>">
+                                                                <?= date('d/m', strtotime($s['fecha'])) . ' · ' . htmlspecialchars($s['turno']) ?>
+                                                            </span>
                                                         <?php endforeach; ?>
                                                     </div>
                                                 </div>
@@ -192,29 +196,54 @@
                                 <?php endif; ?>
                             <?php endif; ?>
 
-                            <h6 class="fw-semibold small text-uppercase text-muted mt-2">Cargado actualmente en esta quincena</h6>
+                            <h6 class="fw-semibold small text-uppercase text-muted mt-2">
+                                Disponibilidad guardada en esta quincena (previa al reparto)
+                            </h6>
+                            <p class="small text-muted mb-2">
+                                El reparto automático solo asignará estos pares exactos <code>(fecha, turno)</code>; el resto quedará <code>SIN CUBRIR</code>.
+                            </p>
                             <div class="table-responsive">
                                 <table class="table table-sm table-striped align-middle small mb-0">
                                     <thead>
                                         <tr>
                                             <th>Leg.</th>
                                             <th>Efectivo</th>
-                                            <th class="text-end">Turnos ofrecidos</th>
+                                            <th>Pares (fecha, turno) guardados</th>
+                                            <th class="text-end">Cant.</th>
                                         </tr>
                                     </thead>
                                     <tbody>
                                         <?php foreach ($activos as $p): ?>
-                                            <?php $cant = $conteoPersonal[(int)$p->id] ?? 0; ?>
-                                            <tr>
+                                            <?php
+                                            $pid = (int)$p->id;
+                                            $slotsGuardados = $slotsPorPersonal[$pid] ?? [];
+                                            $cant = $conteoPersonal[$pid] ?? count($slotsGuardados);
+                                            $recienGuardado = isset($guardadosPidsMap[$pid]);
+                                            ?>
+                                            <tr class="<?= $recienGuardado ? 'table-success' : '' ?>">
                                                 <td><?= htmlspecialchars((string)($p->legajo ?? '-')) ?></td>
-                                                <td>
+                                                <td class="text-nowrap">
                                                     <?= htmlspecialchars($p->nombre) ?>
                                                     <?php if ((int)$p->es_encargado === 1): ?>
                                                         <span class="badge text-bg-dark">Enc.</span>
                                                     <?php endif; ?>
+                                                    <?php if ($recienGuardado): ?>
+                                                        <span class="badge text-bg-success">Guardado</span>
+                                                    <?php endif; ?>
+                                                </td>
+                                                <td id="disp-guardada-slots-<?= $pid ?>">
+                                                    <?php if (empty($slotsGuardados)): ?>
+                                                        <span class="text-muted fst-italic">Sin disponibilidad cargada</span>
+                                                    <?php else: ?>
+                                                        <?php foreach ($slotsGuardados as $sg): ?>
+                                                            <span class="disp-chip" title="<?= htmlspecialchars($sg['fecha'] . ' · Turno ' . $sg['turno']) ?>">
+                                                                <?= date('d/m', strtotime($sg['fecha'])) . ' · ' . htmlspecialchars($sg['turno']) ?>
+                                                            </span>
+                                                        <?php endforeach; ?>
+                                                    <?php endif; ?>
                                                 </td>
                                                 <td class="text-end">
-                                                    <span class="badge <?= $cant > 0 ? 'text-bg-primary' : 'text-bg-light text-muted' ?>">
+                                                    <span id="disp-guardada-count-<?= $pid ?>" class="badge <?= $cant > 0 ? 'text-bg-primary' : 'text-bg-light text-muted' ?>">
                                                         <?= $cant ?>
                                                     </span>
                                                 </td>
@@ -458,6 +487,34 @@
                         if (!data.ok) {
                             el.checked = !el.checked;
                             alert(data.error || 'No se pudo actualizar la disponibilidad.');
+                        } else {
+                            const pid = data.personal_id || el.dataset.pid;
+                            const slotsEl = document.getElementById('disp-guardada-slots-' + pid);
+                            const countEl = document.getElementById('disp-guardada-count-' + pid);
+                            const tabBtn = document.getElementById('btn-tab-matriz');
+
+                            if (slotsEl && Array.isArray(data.slots_personal)) {
+                                if (data.slots_personal.length === 0) {
+                                    slotsEl.innerHTML = '<span class="text-muted fst-italic">Sin disponibilidad cargada</span>';
+                                } else {
+                                    slotsEl.innerHTML = data.slots_personal.map(s => {
+                                        const partes = String(s.fecha || '').split('-');
+                                        const dm = partes.length === 3 ? (partes[2] + '/' + partes[1]) : s.fecha;
+                                        const span = document.createElement('span');
+                                        span.className = 'disp-chip';
+                                        span.title = s.fecha + ' · Turno ' + s.turno;
+                                        span.textContent = dm + ' · ' + s.turno;
+                                        return span.outerHTML;
+                                    }).join(' ');
+                                }
+                            }
+                            if (countEl && typeof data.count_personal === 'number') {
+                                countEl.textContent = String(data.count_personal);
+                                countEl.className = 'badge ' + (data.count_personal > 0 ? 'text-bg-primary' : 'text-bg-light text-muted');
+                            }
+                            if (tabBtn && typeof data.total_registros === 'number') {
+                                tabBtn.textContent = 'Matriz Manual (' + data.total_registros + ')';
+                            }
                         }
                     } catch (e) {
                         el.checked = !el.checked;

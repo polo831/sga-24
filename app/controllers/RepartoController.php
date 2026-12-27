@@ -81,9 +81,9 @@ class RepartoController extends Controller
 
     /**
      * Algoritmo puro de reparto por quincena:
-     * 1) Preserva asignaciones bloqueadas manualmente.
-     * 2) Cubre cupo del encargado (ej. 8) priorizando extras sin romper descansos ni robar cuellos de botella innecesarios.
-     * 3) Cubre el resto en orden MRV (cuellos de botella primero) equilibrando turnos, extras y compensación de quincena anterior.
+     * 1) Preserva asignaciones bloqueadas manualmente (bloqueado_manual = 1).
+     * 2) Asigna cupos mediante asignarCuposQuincena() filtrando exclusivamente por coincidencia exacta de (fecha, turno) en disponibilidad.
+     * 3) Sin fallbacks: cualquier slot sin candidatos válidos disponibles queda en NULL (SIN CUBRIR).
      */
     public static function calcularReparto(
         array $periodo,
@@ -94,9 +94,32 @@ class RepartoController extends Controller
         array $bordes,
         array $resumenPrevio
     ): array {
-        $porSlotDisp = $dispMapas['por_slot'] ?? [];
-        $conteoDisp = $dispMapas['conteo_por_personal'] ?? [];
+        return self::asignarCuposQuincena(
+            $periodo,
+            $personalActivo,
+            $dispMapas,
+            $feriadosMap,
+            $grillaActual,
+            $bordes,
+            $resumenPrevio
+        );
+    }
 
+    /**
+     * Asigna los cupos de la quincena respetando estrictamente:
+     * - Filas con bloqueado_manual = 1 intactas (incluso si tienen personal_id NULL o sin disponibilidad).
+     * - Para todo slot no bloqueado: candidatos filtrados únicamente por coincidencia exacta de (fecha, turno) en disponibilidad.
+     * - Sin ningún fallback para rellenar huecos: si no hay candidato válido disponible, queda personal_id = NULL.
+     */
+    public static function asignarCuposQuincena(
+        array $periodo,
+        array $personalActivo,
+        array $dispMapas,
+        array $feriadosMap,
+        array $grillaActual,
+        array $bordes,
+        array $resumenPrevio
+    ): array {
         $personalById = [];
         $encargado = null;
         $turnosActuales = [];
@@ -115,6 +138,9 @@ class RepartoController extends Controller
                 $encargado = $p;
             }
         }
+
+        // Índice exacto de disponibilidad [fecha][turno][pid] = true, sin expandir días ni turnos
+        [$dispExacta, $conteoDisp] = self::construirIndiceDisponibilidadExacta($periodo, $dispMapas, $personalById);
 
         // Mapa de descanso inicializado con bordes externos (día -1 turno N, día +1 turno M)
         $asignadoPorFecha = $bordes;
@@ -151,7 +177,7 @@ class RepartoController extends Controller
             }
         }
 
-        // FASE A: Cupo del Encargado (ej. 8 turnos, priorizando extras sin romper descansos)
+        // FASE A: Cupo del Encargado (ej. 8 turnos), únicamente en pares (fecha, turno) con disponibilidad exacta
         if ($encargado !== null) {
             $encId = (int)$encargado->id;
             $cupoEnc = $encargado->cupo_quincena !== null ? (int)$encargado->cupo_quincena : 8;
@@ -164,35 +190,31 @@ class RepartoController extends Controller
                     if ($slot['bloqueado_manual'] === 1 || $slot['personal_id'] !== null) {
                         continue;
                     }
-                    $disponibles = $porSlotDisp[$slot['fecha']][$slot['turno']] ?? [];
-                    if (!in_array($encId, $disponibles, true)) {
+
+                    $candidatosExactos = self::filtrarCandidatosDisponibles(
+                        $slot['fecha'],
+                        $slot['turno'],
+                        $dispExacta,
+                        $personalById,
+                        $asignadoPorFecha,
+                        $turnosActuales
+                    );
+
+                    if (!in_array($encId, $candidatosExactos, true)) {
                         continue;
                     }
 
-                    $checkEnc = AsignacionModel::validarDescanso($asignadoPorFecha, $encId, $slot['fecha'], $slot['turno']);
-                    if (!$checkEnc['valido']) {
-                        continue;
-                    }
-
-                    // Analizar cuántos OTROS efectivos válidos podrían cubrir este slot
+                    // Analizar cuántos OTROS efectivos disponibles exactos podrían cubrir este slot
                     $otrosValidos = 0;
                     $minDispOtro = PHP_INT_MAX;
-                    foreach ($disponibles as $otroPid) {
-                        $otroPid = (int)$otroPid;
-                        if ($otroPid === $encId || !isset($personalById[$otroPid])) {
+                    foreach ($candidatosExactos as $otroPid) {
+                        if ($otroPid === $encId) {
                             continue;
                         }
-                        $cupoOtro = $personalById[$otroPid]->cupo_quincena;
-                        if ($cupoOtro !== null && $turnosActuales[$otroPid] >= (int)$cupoOtro) {
-                            continue;
-                        }
-                        $checkOtro = AsignacionModel::validarDescanso($asignadoPorFecha, $otroPid, $slot['fecha'], $slot['turno']);
-                        if ($checkOtro['valido']) {
-                            $otrosValidos++;
-                            $dispOtro = $conteoDisp[$otroPid] ?? 0;
-                            if ($dispOtro < $minDispOtro) {
-                                $minDispOtro = $dispOtro;
-                            }
+                        $otrosValidos++;
+                        $dispOtro = $conteoDisp[$otroPid] ?? 0;
+                        if ($dispOtro < $minDispOtro) {
+                            $minDispOtro = $dispOtro;
                         }
                     }
 
@@ -211,10 +233,6 @@ class RepartoController extends Controller
                     break;
                 }
 
-                // Ordenar mejor slot para el encargado:
-                // 1) Si el encargado es el único disponible, tomarlo ya para evitar hueco (respetando extra primero).
-                // 2) Priorizar es_extra si prioriza_extra = 1.
-                // 3) Preferir slots donde otros efectivos también abundan (no quitar el único turno a alguien con poca disponibilidad).
                 usort($candidatosSlotEnc, static function ($a, $b) use ($priorizaExtra) {
                     if ($a['es_unico'] !== $b['es_unico']) {
                         return $b['es_unico'] <=> $a['es_unico'];
@@ -242,7 +260,7 @@ class RepartoController extends Controller
             }
         }
 
-        // FASE B: Reparto dinámico MRV (cuellos de botella primero + descanso + equidad + extras + compensación)
+        // FASE B: Reparto dinámico MRV únicamente entre candidatos con disponibilidad exacta (fecha, turno)
         while (true) {
             $mejorSlot = null;
             $mejoresCandidatos = [];
@@ -252,24 +270,16 @@ class RepartoController extends Controller
                     continue;
                 }
 
-                $disponibles = $porSlotDisp[$slot['fecha']][$slot['turno']] ?? [];
-                $validos = [];
+                $validos = self::filtrarCandidatosDisponibles(
+                    $slot['fecha'],
+                    $slot['turno'],
+                    $dispExacta,
+                    $personalById,
+                    $asignadoPorFecha,
+                    $turnosActuales
+                );
 
-                foreach ($disponibles as $pidRaw) {
-                    $pid = (int)$pidRaw;
-                    if (!isset($personalById[$pid])) {
-                        continue;
-                    }
-                    $cupo = $personalById[$pid]->cupo_quincena;
-                    if ($cupo !== null && $turnosActuales[$pid] >= (int)$cupo) {
-                        continue;
-                    }
-                    $check = AsignacionModel::validarDescanso($asignadoPorFecha, $pid, $slot['fecha'], $slot['turno']);
-                    if ($check['valido']) {
-                        $validos[] = $pid;
-                    }
-                }
-
+                // Sin candidatos exactos disponibles: no hay fallback, el slot permanece NULL (SIN CUBRIR)
                 if (empty($validos)) {
                     continue;
                 }
@@ -380,5 +390,94 @@ class RepartoController extends Controller
                 'extras_por_personal' => $extrasActuales,
             ],
         ];
+    }
+
+    /**
+     * Construye el índice exacto [fecha][turno][pid] = true y el conteo por efectivo
+     * a partir de $dispMapas, validando exclusivamente pares (fecha, turno) de la quincena.
+     *
+     * @return array{0: array<string, array<string, array<int, bool>>>, 1: array<int, int>}
+     */
+    private static function construirIndiceDisponibilidadExacta(array $periodo, array $dispMapas, array $personalById): array
+    {
+        $dispExacta = [];
+        $conteo = [];
+        $porSlot = $dispMapas['por_slot'] ?? [];
+        $porPersonal = $dispMapas['por_personal'] ?? [];
+        $tienePorSlot = is_array($porSlot) && !empty($porSlot);
+        $tienePorPersonal = is_array($porPersonal) && !empty($porPersonal);
+
+        foreach ($periodo['fechas'] as $fecha) {
+            foreach (AsignacionModel::TURNOS as $turno) {
+                $clave = $fecha . '|' . $turno;
+                $candidatosSlot = [];
+
+                if ($tienePorSlot && !empty($porSlot[$fecha][$turno]) && is_array($porSlot[$fecha][$turno])) {
+                    foreach ($porSlot[$fecha][$turno] as $pidRaw) {
+                        $pid = (int)$pidRaw;
+                        if (!isset($personalById[$pid])) {
+                            continue;
+                        }
+                        if ($tienePorPersonal && empty($porPersonal[$pid][$clave])) {
+                            continue;
+                        }
+                        $candidatosSlot[$pid] = true;
+                    }
+                } elseif (!$tienePorSlot && $tienePorPersonal) {
+                    foreach ($personalById as $pid => $_p) {
+                        if (!empty($porPersonal[$pid][$clave])) {
+                            $candidatosSlot[$pid] = true;
+                        }
+                    }
+                }
+
+                if (!empty($candidatosSlot)) {
+                    $dispExacta[$fecha][$turno] = $candidatosSlot;
+                    foreach ($candidatosSlot as $pid => $_true) {
+                        $conteo[$pid] = ($conteo[$pid] ?? 0) + 1;
+                    }
+                }
+            }
+        }
+
+        return [$dispExacta, $conteo];
+    }
+
+    /**
+     * Filtra candidatos únicamente por coincidencia exacta de (fecha, turno) en disponibilidad,
+     * cupo disponible y reglas de descanso. Nunca aplica fallbacks sin disponibilidad.
+     *
+     * @return int[]
+     */
+    public static function filtrarCandidatosDisponibles(
+        string $fecha,
+        string $turno,
+        array $dispExacta,
+        array $personalById,
+        array $asignadoPorFecha,
+        array $turnosActuales
+    ): array {
+        $disponibles = $dispExacta[$fecha][$turno] ?? [];
+        if (empty($disponibles)) {
+            return [];
+        }
+
+        $validos = [];
+        foreach ($disponibles as $pid => $_flag) {
+            $pid = (int)$pid;
+            if (!isset($personalById[$pid])) {
+                continue;
+            }
+            $cupo = $personalById[$pid]->cupo_quincena;
+            if ($cupo !== null && ($turnosActuales[$pid] ?? 0) >= (int)$cupo) {
+                continue;
+            }
+            $check = AsignacionModel::validarDescanso($asignadoPorFecha, $pid, $fecha, $turno);
+            if ($check['valido']) {
+                $validos[] = $pid;
+            }
+        }
+
+        return $validos;
     }
 }

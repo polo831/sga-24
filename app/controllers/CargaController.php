@@ -36,7 +36,8 @@ class CargaController extends Controller
 
         $preview = $_SESSION['sga_carga_preview'] ?? null;
         $textoPrevio = $_SESSION['sga_carga_texto'] ?? '';
-        unset($_SESSION['sga_carga_preview'], $_SESSION['sga_carga_texto']);
+        $guardadosPids = $_SESSION['sga_carga_guardados_pids'] ?? [];
+        unset($_SESSION['sga_carga_preview'], $_SESSION['sga_carga_texto'], $_SESSION['sga_carga_guardados_pids']);
 
         Response::render($this->viewDir(__NAMESPACE__), 'carga_rapida', [
             'head'          => SiteController::head(),
@@ -51,6 +52,7 @@ class CargaController extends Controller
             'feedback'      => $feedback,
             'preview'       => $preview,
             'textoPrevio'   => $textoPrevio,
+            'guardadosPids' => $guardadosPids,
         ]);
     }
 
@@ -95,8 +97,9 @@ class CargaController extends Controller
                     $modoTxt = $reemplazar ? 'reemplazando la disponibilidad previa de esos efectivos' : 'sumando a la disponibilidad previa';
                     $_SESSION['sga_carga_feedback'] = [
                         'tipo'    => 'success',
-                        'mensaje' => "Disponibilidad guardada: {$cantSlots} turnos cargados para {$cantEfectivos} efectivo(s) ({$modoTxt}).",
+                        'mensaje' => "Disponibilidad guardada: {$cantSlots} par(es) exacto(s) (fecha, turno) para {$cantEfectivos} efectivo(s) ({$modoTxt}).",
                     ];
+                    $_SESSION['sga_carga_guardados_pids'] = array_map('intval', array_keys($resultado['slots_por_personal']));
                     if (!empty($resultado['errores']) || !empty($resultado['advertencias'])) {
                         $_SESSION['sga_carga_preview'] = $resultado;
                     }
@@ -157,7 +160,19 @@ class CargaController extends Controller
             $disponible
         );
 
-        echo json_encode(['ok' => $ok]);
+        if (!$ok) {
+            echo json_encode(['ok' => false, 'error' => 'No se pudo actualizar la disponibilidad.']);
+            return;
+        }
+
+        $dispMapas = DisponibilidadModel::obtenerMapasQuincena($periodo['anio'], $periodo['mes'], $periodo['quincena']);
+        echo json_encode([
+            'ok'              => true,
+            'personal_id'     => $personalId,
+            'slots_personal'  => $dispMapas['slots_por_personal'][$personalId] ?? [],
+            'count_personal'  => $dispMapas['conteo_por_personal'][$personalId] ?? 0,
+            'total_registros' => $dispMapas['total_registros'] ?? 0,
+        ]);
     }
 
     /**
@@ -277,11 +292,12 @@ class CargaController extends Controller
     }
 
     /**
-     * Parser de mensajes de WhatsApp con disponibilidad.
+     * Parser de mensajes de WhatsApp con disponibilidad exacta (fecha, turno M/T/N).
+     * Nunca expande un pedido a otros días ni a otros turnos.
      * Soporta formatos como:
      *   Apellido: 1M 1T, 4N, 12M
      *   [14:20, 18/12/2026] Gonzalez: 1M/T, 3-5N, 10 M T
-     *   002 - Perez: 16MT, 18N
+     *   002 - Perez: 16/12 M, 18/12/2026 N, 2026-12-20 T
      */
     public static function parsearTextoWhatsapp(string $texto, array $periodo, array $efectivosActivos): array
     {
@@ -290,6 +306,7 @@ class CargaController extends Controller
         $diaFin = (int)$periodo['dia_fin'];
         $anio = (int)$periodo['anio'];
         $mes = (int)$periodo['mes'];
+        $fechasValidas = array_flip($periodo['fechas'] ?? []);
 
         $matches = [];
         $slotsPorPersonal = [];
@@ -314,7 +331,7 @@ class CargaController extends Controller
 
             if (strpos($linea, ':') !== false) {
                 [$identificador, $cuerpo] = explode(':', $linea, 2);
-            } elseif (preg_match('/^([A-Za-zÁÉÍÓÚáéíóúÑñ0-9\s\.\-]+?)\s+(\d{1,2}\s*[MTN].*)$/iu', $linea, $m)) {
+            } elseif (preg_match('/^([A-Za-zÁÉÍÓÚáéíóúÑñ0-9\s\.\-]+?)\s+(\d{1,4}(?:[\/\-]\d{1,2}(?:[\/\-]\d{2,4})?)?\s*[MTN].*)$/iu', $linea, $m)) {
                 $identificador = $m[1];
                 $cuerpo = $m[2];
             } else {
@@ -344,11 +361,14 @@ class CargaController extends Controller
                 continue;
             }
 
-            // Normalizar conectores de rango y espacios internos: "1 al 3 N" -> "1-3N", "1 M / T" -> "1MT"
+            // Normalizar conectores explícitos y espacios entre fecha/día y turno(s):
+            // "1 al 3 N" -> "1-3N", "1 M / T" -> "1MT", "10 M T" -> "10MT", "16/12 M" -> "16/12M"
             $cuerpoNorm = preg_replace('/\b(\d{1,2})\s+al\s+(\d{1,2})\b/iu', '$1-$2', $cuerpo);
             $cuerpoNorm = preg_replace('/([MTN])\s*\/\s*([MTN])/iu', '$1$2', $cuerpoNorm);
-            $cuerpoNorm = preg_replace('/(\d)\s+([MTN]+)\b/iu', '$1$2', $cuerpoNorm);
             $cuerpoNorm = preg_replace('/([MTN])\s*\/\s*([MTN])/iu', '$1$2', $cuerpoNorm);
+            while (preg_match('/(\d[MTN]*)\s+([MTN]+)\b/iu', $cuerpoNorm)) {
+                $cuerpoNorm = preg_replace('/(\d[MTN]*)\s+([MTN]+)\b/iu', '$1$2', $cuerpoNorm);
+            }
 
             $tokens = preg_split('/[\s,;]+|\by\b/iu', $cuerpoNorm, -1, PREG_SPLIT_NO_EMPTY) ?: [];
 
@@ -361,13 +381,71 @@ class CargaController extends Controller
                     continue;
                 }
 
-                // Caso A: Rango de días con turnos -> ej. "1-4N" o "1-4MT"
+                // Caso 0a: Fecha ISO exacta con turnos -> ej. "2026-12-16M" o "2026-12-16MT"
+                if (preg_match('/^(\d{4})-(\d{2})-(\d{2})([MTN]+)$/', $token, $m)) {
+                    $yTok = (int)$m[1];
+                    $mTok = (int)$m[2];
+                    $dTok = (int)$m[3];
+                    $letras = str_split($m[4]);
+                    if ($yTok !== $anio || $mTok !== $mes || !checkdate($mTok, $dTok, $yTok)) {
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): fecha \"{$token}\" fuera del período de esta quincena.";
+                        continue;
+                    }
+                    $dias = array_merge($diasPendientes, [$dTok]);
+                    $diasPendientes = [];
+                    foreach ($dias as $diaItem) {
+                        foreach ($letras as $t) {
+                            $paresParseados[] = [$diaItem, $t];
+                        }
+                    }
+                    continue;
+                }
+
+                // Caso 0b: Fecha dd/mm o dd/mm/yyyy con turnos -> ej. "16/12M", "16/12/2026TN"
+                if (preg_match('/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?([MTN]+)$/', $token, $m)) {
+                    $dTok = (int)$m[1];
+                    $mTok = (int)$m[2];
+                    $yTok = isset($m[3]) && $m[3] !== ''
+                        ? (strlen($m[3]) === 2 ? 2000 + (int)$m[3] : (int)$m[3])
+                        : $anio;
+                    $letras = str_split($m[4]);
+                    if ($yTok !== $anio || $mTok !== $mes || !checkdate($mTok, $dTok, $yTok)) {
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): fecha \"{$token}\" fuera del período de esta quincena.";
+                        continue;
+                    }
+                    $dias = array_merge($diasPendientes, [$dTok]);
+                    $diasPendientes = [];
+                    foreach ($dias as $diaItem) {
+                        foreach ($letras as $t) {
+                            $paresParseados[] = [$diaItem, $t];
+                        }
+                    }
+                    continue;
+                }
+
+                // Caso 0c: Fecha dd/mm o dd/mm/yyyy sin turnos aún -> ej. "16/12" en "16/12, 18/12 N"
+                if (preg_match('/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/', $token, $m)) {
+                    $dTok = (int)$m[1];
+                    $mTok = (int)$m[2];
+                    $yTok = isset($m[3]) && $m[3] !== ''
+                        ? (strlen($m[3]) === 2 ? 2000 + (int)$m[3] : (int)$m[3])
+                        : $anio;
+                    if ($yTok !== $anio || $mTok !== $mes || !checkdate($mTok, $dTok, $yTok)) {
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): fecha \"{$token}\" fuera del período de esta quincena.";
+                        continue;
+                    }
+                    $diasPendientes[] = $dTok;
+                    continue;
+                }
+
+                // Caso A: Rango ascendente de días con turnos -> ej. "1-4N" o "1-4MT"
                 if (preg_match('/^(\d{1,2})-(\d{1,2})([MTN]+)$/', $token, $m)) {
                     $d1 = (int)$m[1];
                     $d2 = (int)$m[2];
                     $letras = str_split($m[3]);
                     if ($d1 > $d2) {
-                        [$d1, $d2] = [$d2, $d1];
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): rango inválido \"{$token}\" (orden invertido, no se expande).";
+                        continue;
                     }
                     $dias = array_merge($diasPendientes, range($d1, $d2));
                     $diasPendientes = [];
@@ -379,12 +457,13 @@ class CargaController extends Controller
                     continue;
                 }
 
-                // Caso B: Rango de días sin turnos aún -> ej. "1-4"
+                // Caso B: Rango ascendente de días sin turnos aún -> ej. "1-4"
                 if (preg_match('/^(\d{1,2})-(\d{1,2})$/', $token, $m)) {
                     $d1 = (int)$m[1];
                     $d2 = (int)$m[2];
                     if ($d1 > $d2) {
-                        [$d1, $d2] = [$d2, $d1];
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): rango inválido \"{$token}\" (orden invertido, no se expande).";
+                        continue;
                     }
                     $diasPendientes = array_merge($diasPendientes, range($d1, $d2));
                     continue;
@@ -404,13 +483,13 @@ class CargaController extends Controller
                     continue;
                 }
 
-                // Caso D: Día solo -> ej. "1" en "1, 3 y 5 N"
+                // Caso D: Día solo -> ej. "1" en "1, 3 y 5 N" (sin turno nunca se guarda ni se expande)
                 if (preg_match('/^(\d{1,2})$/', $token, $m)) {
                     $diasPendientes[] = (int)$m[1];
                     continue;
                 }
 
-                // Caso E: Solo turnos aplicables a días pendientes o "TODOS" -> ej. "MT" luego de "1, 3"
+                // Caso E: Turno(s) aplicables únicamente a días pendientes explícitos (sin día no se expande)
                 if (preg_match('/^[MTN]+$/', $token)) {
                     if (!empty($diasPendientes)) {
                         $letras = str_split($token);
@@ -421,7 +500,7 @@ class CargaController extends Controller
                         }
                         $diasPendientes = [];
                     } else {
-                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): turno \"{$token}\" sin número de día.";
+                        $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): turno \"{$token}\" sin número de día (no se expande).";
                     }
                     continue;
                 }
@@ -449,11 +528,19 @@ class CargaController extends Controller
             }
 
             foreach ($paresParseados as [$dia, $turno]) {
-                if ($dia < $diaInicio || $dia > $diaFin) {
+                $turno = strtoupper((string)$turno);
+                if (!in_array($turno, AsignacionModel::TURNOS, true)) {
+                    continue;
+                }
+                if ($dia < $diaInicio || $dia > $diaFin || !checkdate($mes, $dia, $anio)) {
                     $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): día {$dia}{$turno} fuera del rango de esta quincena ({$diaInicio} al {$diaFin}).";
                     continue;
                 }
                 $fecha = sprintf('%04d-%02d-%02d', $anio, $mes, $dia);
+                if (!isset($fechasValidas[$fecha])) {
+                    $advertencias[] = "Línea {$numLinea} ({$efectivo->nombre}): fecha {$fecha} {$turno} fuera de la quincena activa.";
+                    continue;
+                }
                 $clave = $fecha . '|' . $turno;
                 if (!isset($vistos[$clave])) {
                     $vistos[$clave] = true;
@@ -465,10 +552,22 @@ class CargaController extends Controller
             }
         }
 
-        // Eliminar efectivos que quedaron sin slots válidos
+        $ordenTurnos = ['M' => 1, 'T' => 2, 'N' => 3];
+        $compararSlots = static function (array $a, array $b) use ($ordenTurnos): int {
+            $cmp = strcmp($a['fecha'], $b['fecha']);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+            return ($ordenTurnos[$a['turno']] ?? 9) <=> ($ordenTurnos[$b['turno']] ?? 9);
+        };
+
+        // Eliminar efectivos que quedaron sin slots válidos y ordenar sus pares exactos (fecha, turno)
         foreach ($slotsPorPersonal as $pid => $lista) {
             if (empty($lista)) {
                 unset($slotsPorPersonal[$pid], $matches[$pid]);
+            } else {
+                usort($slotsPorPersonal[$pid], $compararSlots);
+                usort($matches[$pid]['slots'], $compararSlots);
             }
         }
 
